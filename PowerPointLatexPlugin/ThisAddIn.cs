@@ -27,6 +27,12 @@ namespace PowerPointLatexPlugin
         private float lastPreviewWidth;
         private float lastPreviewHeight;
 
+        private string lastObservedLatexText = "";
+        private string lastRenderedPreviewText = "";
+        private DateTime lastLatexTextChangeTime;
+        private bool previewNeedsRerender = false;
+        private const int PreviewRenderDebounceMs = 50;
+
         private void ThisAddIn_Startup(object sender, System.EventArgs e)
         {
             // NEW
@@ -130,6 +136,10 @@ namespace PowerPointLatexPlugin
                 {
                     latexPreviewTimer.Stop();
                     activeLatexPreview = null;
+
+                    previewNeedsRerender = false;
+                    lastObservedLatexText = "";
+                    lastRenderedPreviewText = "";
 
                     try
                     {
@@ -252,6 +262,13 @@ namespace PowerPointLatexPlugin
                 lastPreviewWidth = sourceShape.Width;
                 lastPreviewHeight = sourceShape.Height;
 
+                string currentText = sourceShape.TextFrame.TextRange.Text;
+
+                lastObservedLatexText = currentText;
+                lastRenderedPreviewText = currentText;
+                lastLatexTextChangeTime = DateTime.Now;
+                previewNeedsRerender = false;
+
                 // Live-Synchronisierung starten
                 if (activeLatexPreview != null)
                 {
@@ -304,6 +321,35 @@ namespace PowerPointLatexPlugin
                 return;
             }
 
+            string currentText = activeLatexField.TextFrame.TextRange.Text;
+
+            if (currentText != lastObservedLatexText)
+            {
+                lastObservedLatexText = currentText;
+                lastLatexTextChangeTime = DateTime.Now;
+                previewNeedsRerender = true;
+            }
+
+            if (previewNeedsRerender)
+            {
+                double idleMs = (DateTime.Now - lastLatexTextChangeTime).TotalMilliseconds;
+
+                if (idleMs >= PreviewRenderDebounceMs)
+                {
+                    try
+                    {
+                        RebuildLatexPreview();
+
+                        previewNeedsRerender = false;
+                        lastRenderedPreviewText = currentText;
+                    }
+                    catch
+                    {
+
+                    }
+                }
+            }
+
             try
             {
                 float currentLeft =
@@ -348,7 +394,7 @@ namespace PowerPointLatexPlugin
             PowerPoint.Shape sourceShape)
         {
             string latexSource =
-                sourceShape.Tags["LatexSource"];
+                sourceShape.TextFrame.TextRange.Text;
 
             if (string.IsNullOrEmpty(latexSource))
                 return null;
@@ -462,6 +508,28 @@ namespace PowerPointLatexPlugin
             shape.Top =
                 sourceShape.Top +
                 (maxHeight - shape.Height) / 2;
+        }
+
+        private void RebuildLatexPreview()
+        {
+            if (activeLatexField == null)
+                return;
+
+            PowerPoint.Slide slide = this.Application.ActiveWindow.View.Slide;
+
+            DeleteExistingPreview(slide, activeLatexField.Id);
+
+            activeLatexPreview = CreateLatexPreview(activeLatexField);
+
+            if (activeLatexPreview != null)
+            {
+                FitShapeIntoLatexField(activeLatexPreview, activeLatexField);
+
+                lastPreviewLeft = activeLatexField.Left;
+                lastPreviewTop = activeLatexField.Top;
+                lastPreviewWidth = activeLatexField.Width;
+                lastPreviewHeight = activeLatexField.Height;
+            }
         }
 
         #region VSTO generated code
