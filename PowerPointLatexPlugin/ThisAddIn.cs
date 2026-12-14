@@ -79,7 +79,7 @@ namespace PowerPointLatexPlugin
             try
             {
                 if ((selection.Type ==
-                    PowerPoint.PpSelectionType.ppSelectionShapes || 
+                    PowerPoint.PpSelectionType.ppSelectionShapes ||
                     selection.Type ==
                     PowerPoint.PpSelectionType.ppSelectionText)
                     && selection.ShapeRange.Count == 1)
@@ -151,47 +151,98 @@ namespace PowerPointLatexPlugin
                             latexSource
                         );
 
-                        string imagePath =
-                               LatexRenderer.RenderToSvg(latexSource);      
+                        PowerPoint.Slide slide = (PowerPoint.Slide)activeLatexField.Parent;
 
-                        PowerPoint.Slide slide = this.Application.ActiveWindow.View.Slide;
-
+                        // Preview beim verlassen immer entfernen
                         DeleteExistingPreview(slide, activeLatexField.Id);
 
-                        DeleteExistingRender(slide, activeLatexField.Id);
+                        if (string.IsNullOrWhiteSpace(latexSource))
+                        {
+                            DeleteExistingRender(slide, activeLatexField.Id);
 
-                        PowerPoint.Shape renderedFormula =
-                            slide.Shapes.AddPicture(
-                                imagePath,
-                                Office.MsoTriState.msoFalse,
-                                Office.MsoTriState.msoTrue,
-                                activeLatexField.Left,
-                                activeLatexField.Top,
-                                -1,
-                                -1
+                            // Leeres Feld sichtbar lassen
+                            activeLatexField.Visible = Office.MsoTriState.msoTrue;
+
+                            // Grauer Rahmen
+                            activeLatexField.Line.Visible = Office.MsoTriState.msoTrue;
+
+                            activeLatexField.Line.ForeColor.RGB = 0xA0A0A0;
+                            activeLatexField.Line.Weight = 1.0f;
+
+                            activeLatexField.Tags.Add("LatexEmpty", "true");
+                            activeLatexField.Tags.Add("LatexError", "false");
+                        }
+                        else
+                        {
+
+                            //Formel rendern
+                            string imagePath = LatexRenderer.RenderToSvg(latexSource);
+
+                            DeleteExistingRender(slide, activeLatexField.Id);
+
+                            PowerPoint.Shape renderedFormula =
+                                slide.Shapes.AddPicture(
+                                    imagePath,
+                                    Office.MsoTriState.msoFalse,
+                                    Office.MsoTriState.msoTrue,
+                                    activeLatexField.Left,
+                                    activeLatexField.Top,
+                                    -1,
+                                    -1
+                                );
+
+                            FitShapeIntoLatexField(renderedFormula, activeLatexField);
+
+                            // Rendering kennzeichnen
+                            renderedFormula.Tags.Add("LatexRender", "true");
+
+                            renderedFormula.Tags.Add(
+                                "SourceShapeId",
+                                activeLatexField.Id.ToString()
                             );
 
-                        FitShapeIntoLatexField(renderedFormula, activeLatexField);
+                            if (string.Equals(
+                                activeLatexField.Tags["LatexError"],
+                                "true", StringComparison.OrdinalIgnoreCase)
+                            ||
+                            string.Equals(activeLatexField.Tags["LatexEmpty"],
+                            "true", StringComparison.OrdinalIgnoreCase)) 
+                            {
+                                activeLatexField.Line.Visible = Office.MsoTriState.msoFalse;
 
-                        // Rendering kennzeichnen
-                        renderedFormula.Tags.Add("LatexRender", "true");
+                                activeLatexField.Tags.Add("LatexError", "false");
+                                activeLatexField.Tags.Add("LatexEmpty", "false");
+                            }
 
-                        renderedFormula.Tags.Add(
-                            "SourceShapeId",
-                            activeLatexField.Id.ToString()
-                        );
-
-                        // LaTeX-Quelltext verstecken
-                        activeLatexField.Visible = Office.MsoTriState.msoFalse;  
+                            // LaTeX-Quelltext verstecken
+                            activeLatexField.Visible = Office.MsoTriState.msoFalse;
+                        }
                     }
-                    catch
+                    catch (Exception ex)
                     {
-                    }
+                        System.Diagnostics.Debug.WriteLine(
+                            "LaTeX rendering failed: " + ex.Message);
 
-                    activeLatexField = null;
+                        try
+                        {
+                            // Quelltext sichtbar lassen
+                            activeLatexField.Visible = Office.MsoTriState.msoTrue;
+
+                            // Roten Fehlerramen anzeigen
+                            activeLatexField.Line.Visible = Office.MsoTriState.msoTrue;
+
+                            activeLatexField.Line.ForeColor.RGB = 255;
+                            activeLatexField.Line.Weight = 1.5f;
+
+                            activeLatexField.Tags.Add("LatexError", "true");
+                        }
+                        catch (Exception shapeException)
+                        {
+                            System.Diagnostics.Debug.WriteLine(shapeException.Message);
+                        }
+                    }
                 }
             }
-
 
             // 2. Neues LaTeX-Feld wurde ausgewählt
             if (currentLatexField != null)
@@ -340,12 +391,17 @@ namespace PowerPointLatexPlugin
                     {
                         RebuildLatexPreview();
 
-                        previewNeedsRerender = false;
                         lastRenderedPreviewText = currentText;
                     }
-                    catch
+                    catch (Exception ex)
                     {
-
+                        System.Diagnostics.Debug.WriteLine(
+                            "LaTeX preview rendering failed: " +
+                            ex.Message);
+                    }
+                    finally
+                    {
+                        previewNeedsRerender = false;
                     }
                 }
             }
@@ -402,17 +458,17 @@ namespace PowerPointLatexPlugin
             PowerPoint.Slide slide =
                 this.Application.ActiveWindow.View.Slide;
 
-            // Erst alte Preview dieses Feldes entfernen
-            DeleteExistingPreview(
-                slide,
-                sourceShape.Id
-            );
-
             string previewPath =
                 LatexRenderer.RenderToSvg(
                     latexSource,
                     0.35
                 );
+
+            // Alte Preview erst nach erfolgreichem Rendering löschen
+            DeleteExistingPreview(
+                slide,
+                sourceShape.Id
+            );
 
             PowerPoint.Shape preview =
                 slide.Shapes.AddPicture(
@@ -515,16 +571,10 @@ namespace PowerPointLatexPlugin
             if (activeLatexField == null)
                 return;
 
-            PowerPoint.Slide slide = this.Application.ActiveWindow.View.Slide;
-
-            DeleteExistingPreview(slide, activeLatexField.Id);
-
             activeLatexPreview = CreateLatexPreview(activeLatexField);
 
             if (activeLatexPreview != null)
             {
-                FitShapeIntoLatexField(activeLatexPreview, activeLatexField);
-
                 lastPreviewLeft = activeLatexField.Left;
                 lastPreviewTop = activeLatexField.Top;
                 lastPreviewWidth = activeLatexField.Width;
