@@ -76,6 +76,8 @@ namespace PowerPointLatexPlugin
             if (isSwitchingLatexMode)
                 return;
 
+            PowerPoint.Shape renderedShapeToOpen = null;
+
             try
             {
                 if ((selection.Type ==
@@ -89,8 +91,7 @@ namespace PowerPointLatexPlugin
 
                     if (selectedShape.Tags["LatexRender"] == "true")
                     {
-                        OpenLatexEditor(selectedShape);
-                        return;
+                        renderedShapeToOpen = selectedShape;
                     }
                 }
             }
@@ -134,6 +135,8 @@ namespace PowerPointLatexPlugin
 
                 if (!stillSameField)
                 {
+                    isSwitchingLatexMode = true;
+
                     latexPreviewTimer.Stop();
                     activeLatexPreview = null;
 
@@ -241,7 +244,18 @@ namespace PowerPointLatexPlugin
                             System.Diagnostics.Debug.WriteLine(shapeException.Message);
                         }
                     }
+                    finally
+                    {
+                        activeLatexField = null;
+                        isSwitchingLatexMode = false;
+                    }
                 }
+            }
+
+            if (renderedShapeToOpen != null)
+            {
+                OpenLatexEditor(renderedShapeToOpen);
+                return;
             }
 
             // 2. Neues LaTeX-Feld wurde ausgewählt
