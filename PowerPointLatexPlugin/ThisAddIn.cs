@@ -33,6 +33,9 @@ namespace PowerPointLatexPlugin
         private bool previewNeedsRerender = false;
         private const int PreviewRenderDebounceMs = 50;
 
+        private int activeLatexFieldId = -1;
+        private PowerPoint.Slide activeLatexFieldSlide = null;
+
         private void ThisAddIn_Startup(object sender, System.EventArgs e)
         {
             // NEW
@@ -75,6 +78,8 @@ namespace PowerPointLatexPlugin
 
             if (isSwitchingLatexMode)
                 return;
+
+            CleanupDeletedLatexField();
 
             PowerPoint.Shape renderedShapeToOpen = null;
 
@@ -247,6 +252,8 @@ namespace PowerPointLatexPlugin
                     finally
                     {
                         activeLatexField = null;
+                        activeLatexFieldSlide = null;
+                        activeLatexFieldId = -1;
                         isSwitchingLatexMode = false;
                     }
                 }
@@ -268,6 +275,10 @@ namespace PowerPointLatexPlugin
                 if (isNewSelection)
                 {
                     activeLatexField = currentLatexField;
+
+                    activeLatexFieldId = currentLatexField.Id;
+
+                    activeLatexFieldSlide = (PowerPoint.Slide)currentLatexField.Parent;
 
                     try
                     {
@@ -317,6 +328,10 @@ namespace PowerPointLatexPlugin
                 // Als aktives LaTeX-Feld merken
                 activeLatexField = sourceShape;
 
+                activeLatexFieldId = sourceShape.Id;
+
+                activeLatexFieldSlide = (PowerPoint.Slide)sourceShape.Parent;
+
                 // halbtransparente Formel-Vorschau erstellen
                 activeLatexPreview =
                     CreateLatexPreview(sourceShape);
@@ -342,10 +357,6 @@ namespace PowerPointLatexPlugin
 
                 // Shape auswählen
                 sourceShape.Select(Office.MsoTriState.msoTrue);
-
-                // Direkt Textbearbeitung aktivieren
-                sourceShape.TextFrame.TextRange.Select();
-
             }
             finally
             {
@@ -380,6 +391,12 @@ namespace PowerPointLatexPlugin
 
         private void LatexPreviewTimer_Tick(object sender, EventArgs e)
         {
+            if (isSwitchingLatexMode)
+                return;
+
+            if (CleanupDeletedLatexField())
+                return;
+
             if (activeLatexField == null ||
                 activeLatexPreview == null)
             {
@@ -593,6 +610,58 @@ namespace PowerPointLatexPlugin
                 lastPreviewTop = activeLatexField.Top;
                 lastPreviewWidth = activeLatexField.Width;
                 lastPreviewHeight = activeLatexField.Height;
+            }
+        }
+
+
+        private bool CleanupDeletedLatexField()
+        {
+            if (activeLatexField == null || activeLatexFieldSlide == null)
+            {
+                return false;
+            }
+
+            try
+            {
+                // Check ob Sourcefeld noch existiert
+                foreach (PowerPoint.Shape shape in activeLatexFieldSlide.Shapes)
+                {
+                    if (shape.Id == activeLatexFieldId)
+                        return false;
+                }
+
+                // Kein Sourcefeld mehr
+                isSwitchingLatexMode = true;
+
+                try
+                {
+                    latexPreviewTimer.Stop();
+
+                    DeleteExistingPreview(activeLatexFieldSlide, activeLatexFieldId);
+
+                    DeleteExistingRender(activeLatexFieldSlide, activeLatexFieldId);
+                }
+                finally
+                {
+                    activeLatexPreview = null;
+                    activeLatexField = null;
+                    activeLatexFieldSlide = null;
+                    activeLatexFieldId = -1;
+
+                    previewNeedsRerender = false;
+                    lastObservedLatexText = "";
+                    lastRenderedPreviewText = "";
+
+                    isSwitchingLatexMode = false;
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine(
+                    "LaTex cleanup failed: " + ex.Message);
+
+                return false;
             }
         }
 
