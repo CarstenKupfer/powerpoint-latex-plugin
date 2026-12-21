@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Windows.Forms;
 using System.Runtime.InteropServices;
 using PowerPoint = Microsoft.Office.Interop.PowerPoint;
 using Office = Microsoft.Office.Core;
@@ -7,6 +8,11 @@ namespace PowerPointLatexPlugin
 {
     internal class LatexFieldDrawer : IDisposable
     {
+        private const int WM_NCLBUTTONDOWN = 0x00A1;
+        private const uint GA_ROOT = 2;
+
+        private IntPtr drawingWindow = IntPtr.Zero;
+
         private const int WH_MOUSE = 7;
 
         private const int WM_MOUSEMOVE = 0x0200;
@@ -23,17 +29,28 @@ namespace PowerPointLatexPlugin
 
         private PowerPoint.Shape previewShape;
 
+        private readonly Timer toggleResetTimer = new Timer
+        {
+            Interval = 50
+        };
+
         public event Action DrawingFinished;
 
         public LatexFieldDrawer(PowerPoint.Application application)
         {
             this.application = application;
             hookProc = MouseHookCallback;
+
+            toggleResetTimer.Tick += ToggleResetTimer_Tick;
         }
 
         public void Start()
         {
             Stop();
+
+            drawingWindow = GetAncestor(
+                GetForegroundWindow(),
+                GA_ROOT);
 
             hookId = SetWindowsHookEx(
                 WH_MOUSE,
@@ -52,6 +69,18 @@ namespace PowerPointLatexPlugin
             }
 
             isDragging = false;
+
+            toggleResetTimer.Stop();
+        }
+
+        private void ToggleResetTimer_Tick(object sender, EventArgs e)
+        {
+            if ((Control.MouseButtons & MouseButtons.Left) != MouseButtons.None)
+                return;
+
+            toggleResetTimer.Stop();
+
+            DrawingFinished?.Invoke();
         }
 
         private IntPtr MouseHookCallback(
@@ -66,9 +95,25 @@ namespace PowerPointLatexPlugin
                 MOUSEHOOKSTRUCT mouseData =
                     Marshal.PtrToStructure<MOUSEHOOKSTRUCT>(lParam);
 
+                if (message == WM_NCLBUTTONDOWN)
+                {
+                    Stop();
+                    DrawingFinished?.Invoke();
+
+                    return CallNextHookEx(
+                        IntPtr.Zero, nCode, wParam, lParam);
+                }
+
                 if (message == WM_LBUTTONDOWN)
                 {
-                    if (IsPointInsideSlide(mouseData.pt))
+                    IntPtr clickedWindow = GetAncestor(
+                        mouseData.hwnd,
+                        GA_ROOT
+                    );
+
+                    if (drawingWindow != IntPtr.Zero &&
+                        clickedWindow == drawingWindow &&
+                        IsPointInsideSlide(mouseData.pt))
                     {
                         startPoint = mouseData.pt;
                         isDragging = true;
@@ -79,6 +124,18 @@ namespace PowerPointLatexPlugin
                     }
 
                     Stop();
+
+                    if (clickedWindow == drawingWindow)
+                    {
+                        toggleResetTimer.Start();
+                    }
+                    else
+                    {
+                        DrawingFinished?.Invoke();
+                    }
+
+                    return CallNextHookEx(
+                        IntPtr.Zero, nCode, wParam, lParam);
                 }
 
                 if (message == WM_MOUSEMOVE && isDragging)
@@ -130,15 +187,15 @@ namespace PowerPointLatexPlugin
                 1
             );
 
-            // Keine Füllung
+            // Disable shape fill
             previewShape.Fill.Visible =
                 Office.MsoTriState.msoFalse;
 
-            // Sichtbare Umrandung
+            // Enable shape outline
             previewShape.Line.Visible =
                 Office.MsoTriState.msoTrue;
 
-            // Gestrichelte Linie
+            // Use a dashed outline
             previewShape.Line.DashStyle =
                 Office.MsoLineDashStyle.msoLineDash;
         }
@@ -267,7 +324,7 @@ namespace PowerPointLatexPlugin
                     height
                 );
 
-            // Das Feld soll die vom User aufgezogene Größe behalten
+            // Preserve the dimensions defined by the user
             textBox.TextFrame.AutoSize = PowerPoint.PpAutoSize.ppAutoSizeNone;
 
             textBox.TextFrame.WordWrap = Office.MsoTriState.msoTrue;
@@ -314,6 +371,9 @@ namespace PowerPointLatexPlugin
         public void Dispose()
         {
             Stop();
+
+            toggleResetTimer.Tick -= ToggleResetTimer_Tick;
+            toggleResetTimer.Dispose();
         }
 
         private delegate IntPtr HookProc(
@@ -361,5 +421,14 @@ namespace PowerPointLatexPlugin
 
         [DllImport("kernel32.dll")]
         private static extern uint GetCurrentThreadId();
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetAncestor(
+            IntPtr hwnd,
+            uint gaFlags);
+
     }
 }

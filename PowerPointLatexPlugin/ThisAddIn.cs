@@ -1,18 +1,13 @@
 ﻿using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Text;
-using System.Xml.Linq;
 using PowerPoint = Microsoft.Office.Interop.PowerPoint;
 using Office = Microsoft.Office.Core;
-using Microsoft.Office.Interop.PowerPoint;
 
 namespace PowerPointLatexPlugin
 {
     public partial class ThisAddIn
     {
 
-        // NEW: handles our own LaTeX field drawing mode
+        // Handles custom LaTeX field drawing
         private LatexFieldDrawer latexFieldDrawer;
 
         private PowerPoint.Shape activeLatexField = null;
@@ -28,7 +23,6 @@ namespace PowerPointLatexPlugin
         private float lastPreviewHeight;
 
         private string lastObservedLatexText = "";
-        private string lastRenderedPreviewText = "";
         private DateTime lastLatexTextChangeTime;
         private bool previewNeedsRerender = false;
         private const int PreviewRenderDebounceMs = 50;
@@ -38,23 +32,17 @@ namespace PowerPointLatexPlugin
 
         private void ThisAddIn_Startup(object sender, System.EventArgs e)
         {
-            // NEW
-            latexFieldDrawer =
-                new LatexFieldDrawer(this.Application);
+            latexFieldDrawer = new LatexFieldDrawer(this.Application);
 
-            latexFieldDrawer.DrawingFinished += () =>
-            {
-                Globals.Ribbons.MathRibbon.ResetInsertLatexToggle();
-            };
+            latexFieldDrawer.DrawingFinished +=
+                LatexFieldDrawer_DrawingFinished;
+
+            latexPreviewTimer = new System.Windows.Forms.Timer();
+            latexPreviewTimer.Interval = 50;
+            latexPreviewTimer.Tick += LatexPreviewTimer_Tick;
 
             this.Application.WindowSelectionChange +=
                 Application_WindowSelectionChange;
-
-            latexPreviewTimer = new System.Windows.Forms.Timer();
-
-            latexPreviewTimer.Interval = 50;
-
-            latexPreviewTimer.Tick += LatexPreviewTimer_Tick;
         }
 
 
@@ -63,13 +51,46 @@ namespace PowerPointLatexPlugin
             latexFieldDrawer.Start();
         }
 
+        public void StopLatexFieldDrawing()
+        {
+            latexFieldDrawer?.Stop();
+        }
+
 
         private void ThisAddIn_Shutdown(object sender, System.EventArgs e)
         {
-            latexPreviewTimer?.Stop();
-            latexPreviewTimer?.Dispose();
+            // Unsubscribe PowerPoint events
+            try
+            {
+                this.Application.WindowSelectionChange -=
+                    Application_WindowSelectionChange;
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine(
+                    "Failed to unsubscribe selection event: " + ex);
+            }
 
-            latexFieldDrawer?.Dispose();
+            // Stop and dispose preview timer
+            if (latexPreviewTimer != null)
+            {
+                latexPreviewTimer.Stop();
+
+                latexPreviewTimer.Tick -= LatexPreviewTimer_Tick;
+
+                latexPreviewTimer.Dispose();
+                latexPreviewTimer = null;
+            }
+
+            // Unsubscribe drawing event and dispose drawer
+            if (latexFieldDrawer != null)
+            {
+                latexFieldDrawer.DrawingFinished -=
+                    LatexFieldDrawer_DrawingFinished;
+
+                latexFieldDrawer.Dispose();
+                latexFieldDrawer = null;
+            }
         }
 
         private void Application_WindowSelectionChange(
@@ -82,61 +103,45 @@ namespace PowerPointLatexPlugin
             CleanupDeletedLatexField();
 
             PowerPoint.Shape renderedShapeToOpen = null;
-
-            try
-            {
-                if ((selection.Type ==
-                    PowerPoint.PpSelectionType.ppSelectionShapes ||
-                    selection.Type ==
-                    PowerPoint.PpSelectionType.ppSelectionText)
-                    && selection.ShapeRange.Count == 1)
-                {
-                    PowerPoint.Shape selectedShape =
-                        selection.ShapeRange[1];
-
-                    if (selectedShape.Tags["LatexRender"] == "true")
-                    {
-                        renderedShapeToOpen = selectedShape;
-                    }
-                }
-            }
-            catch
-            {
-            }
-
             PowerPoint.Shape currentLatexField = null;
 
             try
             {
-                if (selection.Type ==
-                        PowerPoint.PpSelectionType.ppSelectionShapes ||
-                    selection.Type ==
-                        PowerPoint.PpSelectionType.ppSelectionText)
-                {
-                    if (selection.ShapeRange.Count == 1)
-                    {
-                        PowerPoint.Shape shape =
-                            selection.ShapeRange[1];
+                PowerPoint.PpSelectionType selectionType = selection.Type;
 
-                        if (shape.Tags["LatexField"] == "true")
+                if (selectionType == PowerPoint.PpSelectionType.ppSelectionShapes ||
+                    selectionType == PowerPoint.PpSelectionType.ppSelectionText)
+                {
+                    PowerPoint.ShapeRange shapeRange = selection.ShapeRange;
+
+                    if (shapeRange.Count == 1)
+                    {
+                        PowerPoint.Shape selectedShape = shapeRange[1];
+
+                        if (HasTrueTag(selectedShape, "LatexRender"))
                         {
-                            currentLatexField = shape;
+                            renderedShapeToOpen = selectedShape;
+                        }
+
+                        if (HasTrueTag(selectedShape, "LatexField"))
+                        {
+                            currentLatexField = selectedShape;
                         }
                     }
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                // Aktives Feld nicht verlieren
+                System.Diagnostics.Debug.WriteLine(
+                    "Failed to detect selected LaTeX shape: " + ex);
             }
 
 
-            // 1. Altes LaTeX-Feld wurde verlassen → Source speichern
+            // Save and render the previous LaTeX field
             if (activeLatexField != null)
             {
                 bool stillSameField =
-                    currentLatexField != null &&
-                    currentLatexField.Id == activeLatexField.Id;
+                    IsSameLatexField(currentLatexField, activeLatexField);
 
                 if (!stillSameField)
                 {
@@ -147,7 +152,8 @@ namespace PowerPointLatexPlugin
 
                     previewNeedsRerender = false;
                     lastObservedLatexText = "";
-                    lastRenderedPreviewText = "";
+
+                    PowerPoint.Shape renderedFormula = null;
 
                     try
                     {
@@ -161,17 +167,17 @@ namespace PowerPointLatexPlugin
 
                         PowerPoint.Slide slide = (PowerPoint.Slide)activeLatexField.Parent;
 
-                        // Preview beim verlassen immer entfernen
+                        // Remove preview when leaving the field
                         DeleteExistingPreview(slide, activeLatexField.Id);
 
                         if (string.IsNullOrWhiteSpace(latexSource))
                         {
                             DeleteExistingRender(slide, activeLatexField.Id);
 
-                            // Leeres Feld sichtbar lassen
+                            // Keep empty field visible
                             activeLatexField.Visible = Office.MsoTriState.msoTrue;
 
-                            // Grauer Rahmen
+                            // Display grey border
                             activeLatexField.Line.Visible = Office.MsoTriState.msoTrue;
 
                             activeLatexField.Line.ForeColor.RGB = 0xA0A0A0;
@@ -182,26 +188,22 @@ namespace PowerPointLatexPlugin
                         }
                         else
                         {
-
-                            //Formel rendern
+                            // Render LaTeX
                             string imagePath = LatexRenderer.RenderToSvg(latexSource);
 
-                            DeleteExistingRender(slide, activeLatexField.Id);
-
-                            PowerPoint.Shape renderedFormula =
-                                slide.Shapes.AddPicture(
-                                    imagePath,
-                                    Office.MsoTriState.msoFalse,
-                                    Office.MsoTriState.msoTrue,
-                                    activeLatexField.Left,
-                                    activeLatexField.Top,
-                                    -1,
-                                    -1
-                                );
+                            renderedFormula = slide.Shapes.AddPicture(
+                                imagePath,
+                                Office.MsoTriState.msoFalse,
+                                Office.MsoTriState.msoTrue,
+                                activeLatexField.Left,
+                                activeLatexField.Top,
+                                -1,
+                                -1
+                            );
 
                             FitShapeIntoLatexField(renderedFormula, activeLatexField);
 
-                            // Rendering kennzeichnen
+                            // Tag rendered formula
                             renderedFormula.Tags.Add("LatexRender", "true");
 
                             renderedFormula.Tags.Add(
@@ -209,21 +211,34 @@ namespace PowerPointLatexPlugin
                                 activeLatexField.Id.ToString()
                             );
 
-                            if (string.Equals(
-                                activeLatexField.Tags["LatexError"],
-                                "true", StringComparison.OrdinalIgnoreCase)
-                            ||
-                            string.Equals(activeLatexField.Tags["LatexEmpty"],
-                            "true", StringComparison.OrdinalIgnoreCase)) 
+                            // Remove error or empty field border
+                            if (HasTrueTag(activeLatexField, "LatexError") ||
+                                    HasTrueTag(activeLatexField, "LatexEmpty"))
                             {
-                                activeLatexField.Line.Visible = Office.MsoTriState.msoFalse;
+                                activeLatexField.Line.Visible =
+                                    Office.MsoTriState.msoFalse;
 
                                 activeLatexField.Tags.Add("LatexError", "false");
                                 activeLatexField.Tags.Add("LatexEmpty", "false");
                             }
 
-                            // LaTeX-Quelltext verstecken
+                            // Hide LaTeX source
                             activeLatexField.Visible = Office.MsoTriState.msoFalse;
+
+                            // Remove old render shapes only after successful rendering
+                            try
+                            {
+                                DeleteExistingRender(
+                                    slide,
+                                    activeLatexField.Id,
+                                    renderedFormula.Id
+                                );
+                            }
+                            catch (Exception ex)
+                            {
+                                System.Diagnostics.Debug.WriteLine(
+                                    "Old render cleanup failed: " + ex.Message);
+                            }
                         }
                     }
                     catch (Exception ex)
@@ -231,13 +246,30 @@ namespace PowerPointLatexPlugin
                         System.Diagnostics.Debug.WriteLine(
                             "LaTeX rendering failed: " + ex.Message);
 
+                        // Remove incomplete render shape
                         try
                         {
-                            // Quelltext sichtbar lassen
-                            activeLatexField.Visible = Office.MsoTriState.msoTrue;
+                            if (renderedFormula != null)
+                            {
+                                renderedFormula.Delete();
+                            }
+                        }
+                        catch (Exception cleanupException)
+                        {
+                            System.Diagnostics.Debug.WriteLine(
+                                "Failed render cleanup: " +
+                                cleanupException.Message);
+                        }
 
-                            // Roten Fehlerramen anzeigen
-                            activeLatexField.Line.Visible = Office.MsoTriState.msoTrue;
+                        try
+                        {
+                            // Keep source visible
+                            activeLatexField.Visible =
+                                Office.MsoTriState.msoTrue;
+
+                            // Display red error border
+                            activeLatexField.Line.Visible =
+                                Office.MsoTriState.msoTrue;
 
                             activeLatexField.Line.ForeColor.RGB = 255;
                             activeLatexField.Line.Weight = 1.5f;
@@ -246,7 +278,8 @@ namespace PowerPointLatexPlugin
                         }
                         catch (Exception shapeException)
                         {
-                            System.Diagnostics.Debug.WriteLine(shapeException.Message);
+                            System.Diagnostics.Debug.WriteLine(
+                                shapeException.Message);
                         }
                     }
                     finally
@@ -265,12 +298,11 @@ namespace PowerPointLatexPlugin
                 return;
             }
 
-            // 2. Neues LaTeX-Feld wurde ausgewählt
+            // Handle newly selected LaTeX field
             if (currentLatexField != null)
             {
                 bool isNewSelection =
-                    activeLatexField == null ||
-                    activeLatexField.Id != currentLatexField.Id;
+                    !IsSameLatexField(activeLatexField, currentLatexField);
 
                 if (isNewSelection)
                 {
@@ -279,64 +311,83 @@ namespace PowerPointLatexPlugin
                     activeLatexFieldId = currentLatexField.Id;
 
                     activeLatexFieldSlide = (PowerPoint.Slide)currentLatexField.Parent;
-
-                    try
-                    {
-                        string savedLatex =
-                            currentLatexField.Tags["LatexSource"];
-                    }
-                    catch
-                    {
-                    }
                 }
+            }
+        }
+
+        private bool IsSameLatexField(PowerPoint.Shape first, PowerPoint.Shape second)
+        {
+            if (first == null || second == null)
+                return false;
+
+            try
+            {
+                PowerPoint.Slide firstSlide = (PowerPoint.Slide)first.Parent;
+
+                PowerPoint.Slide secondSlide = (PowerPoint.Slide)second.Parent;
+
+                return first.Id == second.Id &&
+                    firstSlide.SlideID == secondSlide.SlideID &&
+                    object.ReferenceEquals(firstSlide.Parent, secondSlide.Parent);
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine(
+                    "LaTeX field comparison failed: " + ex.Message);
+
+                return false;
             }
         }
 
         private void OpenLatexEditor(PowerPoint.Shape renderedShape)
         {
-            string sourceShapeIdText = renderedShape.Tags["SourceShapeId"];
-
-            if (!int.TryParse(sourceShapeIdText, out int sourceShapeId))
-                return;
-
-            PowerPoint.Slide slide = this.Application.ActiveWindow.View.Slide;
-
             PowerPoint.Shape sourceShape = null;
-
-            foreach (PowerPoint.Shape shape in slide.Shapes)
-            {
-                if (shape.Id == sourceShapeId)
-                {
-                    sourceShape = shape;
-                    break;
-                }
-            }
-
-            if (sourceShape == null)
-                return;
 
             isSwitchingLatexMode = true;
 
             try
             {
-                // Gerenderte Formel verstecken
-                renderedShape.Visible = Office.MsoTriState.msoFalse;
 
-                // Ursprüngliches LaTeX-Feld wieder anzeigen
+                string sourceShapeIdText = renderedShape.Tags["SourceShapeId"];
+
+                if (!int.TryParse(sourceShapeIdText, out int sourceShapeId))
+                    return;
+
+                PowerPoint.Slide slide = (PowerPoint.Slide)renderedShape.Parent;
+
+                foreach (PowerPoint.Shape shape in slide.Shapes)
+                {
+                    if (shape.Id == sourceShapeId)
+                    {
+                        sourceShape = shape;
+                        break;
+                    }
+                }
+
+                if (sourceShape == null)
+                    return;
+
+                // Switch to edit mode
+                renderedShape.Visible = Office.MsoTriState.msoFalse;
                 sourceShape.Visible = Office.MsoTriState.msoTrue;
 
-                // Als aktives LaTeX-Feld merken
                 activeLatexField = sourceShape;
-
                 activeLatexFieldId = sourceShape.Id;
+                activeLatexFieldSlide = slide;
 
-                activeLatexFieldSlide = (PowerPoint.Slide)sourceShape.Parent;
+                // Create preview without blocking the editor on failure
+                activeLatexPreview = null;
 
-                // halbtransparente Formel-Vorschau erstellen
-                activeLatexPreview =
-                    CreateLatexPreview(sourceShape);
+                try
+                {
+                    activeLatexPreview = CreateLatexPreview(sourceShape);
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine(
+                        "LaTeX preview creation failed: " + ex.Message);
+                }
 
-                // Aktuelle Position/Größe merken
                 lastPreviewLeft = sourceShape.Left;
                 lastPreviewTop = sourceShape.Top;
                 lastPreviewWidth = sourceShape.Width;
@@ -345,18 +396,51 @@ namespace PowerPointLatexPlugin
                 string currentText = sourceShape.TextFrame.TextRange.Text;
 
                 lastObservedLatexText = currentText;
-                lastRenderedPreviewText = currentText;
                 lastLatexTextChangeTime = DateTime.Now;
                 previewNeedsRerender = false;
 
-                // Live-Synchronisierung starten
                 if (activeLatexPreview != null)
                 {
                     latexPreviewTimer.Start();
                 }
 
-                // Shape auswählen
                 sourceShape.Select(Office.MsoTriState.msoTrue);
+
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine(
+                        "Failed to open LaTeX editor: " + ex.Message);
+
+                latexPreviewTimer.Stop();
+
+                try
+                {
+                    //Restore original rendered formula
+                    renderedShape.Visible = Office.MsoTriState.msoTrue;
+
+                    if (sourceShape != null)
+                    {
+                        sourceShape.Visible = Office.MsoTriState.msoFalse;
+
+                        DeleteExistingPreview(
+                            (PowerPoint.Slide)sourceShape.Parent, sourceShape.Id);
+                    }
+                }
+                catch (Exception restoreException)
+                {
+                    System.Diagnostics.Debug.WriteLine(
+                        "Failed to restore LaTeX field: " +
+                        restoreException.Message);
+                }
+
+                activeLatexPreview = null;
+                activeLatexField = null;
+                activeLatexFieldSlide = null;
+                activeLatexFieldId = -1;
+
+                previewNeedsRerender = false;
+                lastObservedLatexText = "";
             }
             finally
             {
@@ -365,15 +449,18 @@ namespace PowerPointLatexPlugin
         }
 
         private void DeleteExistingRender(
-            PowerPoint.Slide slide, int sourceShapeId)
+            PowerPoint.Slide slide, int sourceShapeId, int keepShapeId = -1)
         {
             for (int i = slide.Shapes.Count; i >= 1; i--)
             {
-                PowerPoint.Shape shape = slide.Shapes[i];
-
                 try
                 {
-                    bool isLatexRender = shape.Tags["LatexRender"] == "true";
+                    PowerPoint.Shape shape = slide.Shapes[i];
+
+                    if (shape.Id == keepShapeId)
+                        continue;
+
+                    bool isLatexRender = HasTrueTag(shape, "LatexRender");
 
                     bool belongsToSource = shape.Tags["SourceShapeId"] == sourceShapeId.ToString();
 
@@ -382,9 +469,10 @@ namespace PowerPointLatexPlugin
                         shape.Delete();
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
-                    // Shape ist kein LaTeX-Render -> ignorieren
+                    System.Diagnostics.Debug.WriteLine(
+                        "Render cleanup failed: " + ex.Message);
                 }
             }
         }
@@ -403,7 +491,19 @@ namespace PowerPointLatexPlugin
                 return;
             }
 
-            string currentText = activeLatexField.TextFrame.TextRange.Text;
+            string currentText;
+
+            try
+            {
+                currentText = activeLatexField.TextFrame.TextRange.Text;
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine(
+                    "Failed to read LaTeX source text: " + ex);
+
+                return;
+            }
 
             if (currentText != lastObservedLatexText)
             {
@@ -421,8 +521,6 @@ namespace PowerPointLatexPlugin
                     try
                     {
                         RebuildLatexPreview();
-
-                        lastRenderedPreviewText = currentText;
                     }
                     catch (Exception ex)
                     {
@@ -470,8 +568,11 @@ namespace PowerPointLatexPlugin
                 lastPreviewWidth = currentWidth;
                 lastPreviewHeight = currentHeight;
             }
-            catch
+            catch (Exception ex)
             {
+                System.Diagnostics.Debug.WriteLine(
+                    "LaTeX preview synchronization failed: " + ex);
+
                 latexPreviewTimer.Stop();
                 activeLatexPreview = null;
             }
@@ -487,7 +588,7 @@ namespace PowerPointLatexPlugin
                 return null;
 
             PowerPoint.Slide slide =
-                this.Application.ActiveWindow.View.Slide;
+                (PowerPoint.Slide)sourceShape.Parent;
 
             string previewPath =
                 LatexRenderer.RenderToSvg(
@@ -495,65 +596,95 @@ namespace PowerPointLatexPlugin
                     0.35
                 );
 
-            // Alte Preview erst nach erfolgreichem Rendering löschen
-            DeleteExistingPreview(
-                slide,
-                sourceShape.Id
-            );
+            PowerPoint.Shape preview = null;
 
-            PowerPoint.Shape preview =
-                slide.Shapes.AddPicture(
+            try
+            {
+                preview = slide.Shapes.AddPicture(
                     previewPath,
                     Office.MsoTriState.msoFalse,
                     Office.MsoTriState.msoTrue,
                     sourceShape.Left,
                     sourceShape.Top,
                     -1,
-                    -1
+                    -1);
+
+                FitShapeIntoLatexField(preview, sourceShape);
+
+                preview.Tags.Add("LatexPreview", "true");
+
+                preview.Tags.Add(
+                    "SourceShapeId",
+                    sourceShape.Id.ToString()
                 );
 
-            FitShapeIntoLatexField(
-                preview,
-                sourceShape
-            );
+                preview.ZOrder(
+                    Office.MsoZOrderCmd.msoSendBackward
+                );
 
-            preview.Tags.Add(
-                "LatexPreview",
-                "true"
-            );
 
-            preview.Tags.Add(
-                "SourceShapeId",
-                sourceShape.Id.ToString()
-            );
+            }
+            catch
+            {
+                // Remove incomplete preview
+                try
+                {
+                    if (preview != null)
+                    {
+                        preview.Delete();
+                    }
+                }
+                catch (Exception cleanupException)
+                {
+                    System.Diagnostics.Debug.WriteLine(
+                        "Failed preview cleanup: " +
+                        cleanupException.Message);
+                }
+                throw;
+            }
 
-            preview.ZOrder(
-                Office.MsoZOrderCmd.msoSendBackward
-            );
-
+            // Remove old previews only after successful creation
+            try
+            {
+                DeleteExistingPreview(
+                    slide,
+                    sourceShape.Id,
+                    preview.Id);
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine(
+                    "Old preview cleanup failed: " + ex.Message);
+            }
             return preview;
         }
 
-        private void DeleteExistingPreview(PowerPoint.Slide slide, int sourceShapeId)
+
+        private void DeleteExistingPreview(PowerPoint.Slide slide, int sourceShapeId, int keepShapeId = -1)
         {
             for (int i = slide.Shapes.Count; i >= 1; i--)
             {
-                PowerPoint.Shape shape = slide.Shapes[i];
-
                 try
                 {
-                    bool isPreview = shape.Tags["LatexPreview"] == "true";
+                    PowerPoint.Shape shape = slide.Shapes[i];
+
+                    if (shape.Id == keepShapeId)
+                        continue;
+
+                    bool isPreview = HasTrueTag(shape, "LatexPreview");
 
                     bool belongsToSource = shape.Tags["SourceShapeId"] == sourceShapeId.ToString();
 
-                    if(isPreview && belongsToSource)
+                    if (isPreview && belongsToSource)
                     {
                         shape.Delete();
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
-                }     
+                    System.Diagnostics.Debug.WriteLine(
+                        "Preview cleanup failed: " + ex.Message);
+                }
             }
         }
 
@@ -576,8 +707,6 @@ namespace PowerPointLatexPlugin
             float scaleFactor =
                 Math.Min(widthScale, heightScale);
 
-            // Wichtig:
-            // Breite UND Höhe explizit proportional setzen
             shape.LockAspectRatio =
                 Office.MsoTriState.msoFalse;
 
@@ -587,7 +716,7 @@ namespace PowerPointLatexPlugin
             shape.Height =
                 originalHeight * scaleFactor;
 
-            // Im LaTeX-Feld zentrieren
+            // Centre the formula within the LaTeX field
             shape.Left =
                 sourceShape.Left +
                 (maxWidth - shape.Width) / 2;
@@ -602,15 +731,23 @@ namespace PowerPointLatexPlugin
             if (activeLatexField == null)
                 return;
 
-            activeLatexPreview = CreateLatexPreview(activeLatexField);
+            string currentText = activeLatexField.TextFrame.TextRange.Text;
 
-            if (activeLatexPreview != null)
-            {
-                lastPreviewLeft = activeLatexField.Left;
-                lastPreviewTop = activeLatexField.Top;
-                lastPreviewWidth = activeLatexField.Width;
-                lastPreviewHeight = activeLatexField.Height;
-            }
+            // Keep the last valid preview when the input is empty
+            if (string.IsNullOrWhiteSpace(currentText))
+                return;
+
+            PowerPoint.Shape newPreview = CreateLatexPreview(activeLatexField);
+
+            if (newPreview == null)
+                return;
+
+            activeLatexPreview = newPreview;
+
+            lastPreviewLeft = activeLatexField.Left;
+            lastPreviewTop = activeLatexField.Top;
+            lastPreviewWidth = activeLatexField.Width;
+            lastPreviewHeight = activeLatexField.Height;
         }
 
 
@@ -623,14 +760,14 @@ namespace PowerPointLatexPlugin
 
             try
             {
-                // Check ob Sourcefeld noch existiert
+                // Check whether the source field still exists
                 foreach (PowerPoint.Shape shape in activeLatexFieldSlide.Shapes)
                 {
                     if (shape.Id == activeLatexFieldId)
                         return false;
                 }
 
-                // Kein Sourcefeld mehr
+                // Source field no longer exists
                 isSwitchingLatexMode = true;
 
                 try
@@ -650,7 +787,6 @@ namespace PowerPointLatexPlugin
 
                     previewNeedsRerender = false;
                     lastObservedLatexText = "";
-                    lastRenderedPreviewText = "";
 
                     isSwitchingLatexMode = false;
                 }
@@ -659,11 +795,23 @@ namespace PowerPointLatexPlugin
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine(
-                    "LaTex cleanup failed: " + ex.Message);
+                    "LaTeX cleanup failed: " + ex.Message);
 
                 return false;
             }
         }
+
+        private bool HasTrueTag(PowerPoint.Shape shape, string tagName)
+        {
+            return string.Equals(shape.Tags[tagName], "true", StringComparison.OrdinalIgnoreCase);
+
+        }
+
+        private void LatexFieldDrawer_DrawingFinished()
+        {
+            Globals.Ribbons.MathRibbon.ResetInsertLatexToggle();
+        }
+
 
         #region VSTO generated code
 

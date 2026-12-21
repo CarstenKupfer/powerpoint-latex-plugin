@@ -6,37 +6,9 @@ namespace PowerPointLatexPlugin
 {
     internal static class LatexRenderer
     {
-        public static string RenderToPng(string latex)
-        {
-            var parser =
-                WpfMath.Parsers.WpfTeXFormulaParser.Instance;
-
-            var formula =
-                parser.Parse(latex);
-
-            var pngBytes =
-                formula.RenderToPng(
-                    30.0,
-                    0.0,
-                    0.0,
-                    "Arial"
-                );
-
-            string filePath =
-                System.IO.Path.Combine(
-                    System.IO.Path.GetTempPath(),
-                    "PowerPointLatexPlugin_formula.png"
-                );
-
-            System.IO.File.WriteAllBytes(
-                filePath,
-                pngBytes
-            );
-
-            return filePath;
-        }
         public static string RenderToSvg(string latex, double opacity = 1.0)
         {
+            // Restrict opacity to the valid range
             opacity = Math.Max(0.0, Math.Min(1.0, opacity));
 
             string opacityText = opacity.ToString(System.Globalization.CultureInfo.InvariantCulture);
@@ -70,7 +42,7 @@ namespace PowerPointLatexPlugin
             double height =
                 bounds.Height + padding * 2;
 
-            // Formel so verschieben, dass sie bei 0/0 beginnt
+            // Translate the formula to the SVG origin, including padding
             double translateX =
                 -bounds.X + padding;
 
@@ -103,6 +75,7 @@ namespace PowerPointLatexPlugin
                     System.Globalization.CultureInfo.InvariantCulture
                 );
 
+            // Construct the SVG document
             var svgBuilder =
                 new System.Text.StringBuilder();
 
@@ -123,7 +96,7 @@ namespace PowerPointLatexPlugin
                 .AppendLine(
                     "<g transform=\"translate(" +
                     translateXText + " " +
-                    translateYText + ")\" " + 
+                    translateYText + ")\" " +
                     "opacity=\"" + opacityText + "\">"
                 )
                 .AppendLine(svgPathText)
