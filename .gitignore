@@ -426,7 +426,6 @@ FodyWeavers.xsd
 
 # Official VS Code C# Dev Kit Extension exclusion
 #*.lscache
-/PowerPointLatexPlugin/PowerPointLatexPlugin.csproj
-/PowerPointLatexPlugin/PowerPointLatexPlugin.csproj
-/.gitignore
-/.gitignore
+
+# Local VSTO signing configuration
+Signing.local.props
